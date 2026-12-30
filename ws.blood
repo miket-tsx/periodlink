@@ -42,8 +42,32 @@ pub fn ws_read_frames(mut c: Conn) -> bool {
                     break
                 } else if frame.opcode == http.WS_OPCODE_PING {
                     ws_queue_control(mut c, http.WS_OPCODE_PONG, frame.payload.view_of())
-                } else if frame.opcode == http.WS_OPCODE_TEXT {
+                } else if frame.opcode == http.WS_OPCODE_TEXT || frame.opcode == http.WS_OPCODE_BINARY {
+                    if c.ws_frag_opcode != 0 {
+                        ws_close(mut c)
+                        break
+                    }
+                    if !frame.fin {
+                        c.ws_frag_opcode = frame.opcode
+                        c.ws_frag.push_bytes(frame.payload.view_of())
+                    }
                     // Lavalink v4 does not accept client WebSocket messages.
+                } else if frame.opcode == http.WS_OPCODE_CONTINUATION {
+                    if c.ws_frag_opcode == 0 {
+                        ws_close(mut c)
+                        break
+                    }
+                    c.ws_frag.push_bytes(frame.payload.view_of())
+                    if frame.fin {
+                        if c.ws_frag_opcode == http.WS_OPCODE_TEXT
+                            && !std.bytes.is_valid_utf8(c.ws_frag.view_of())
+                        {
+                            ws_close(mut c)
+                            break
+                        }
+                        c.ws_frag_opcode = 0
+                        c.ws_frag.truncate(0)
+                    }
                 } else if frame.opcode != http.WS_OPCODE_PONG {
                     ws_close(mut c)
                     break

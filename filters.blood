@@ -113,6 +113,13 @@ fn invalid(message: str) -> FilterResult {
     FilterResult { normalized: "{}".clone(), error: .Some(message.clone()) }
 }
 
+fn is_builtin_filter(name: str) -> bool {
+    for known in all_filters() {
+        if known == name { return true }
+    }
+    false
+}
+
 /// Validate and canonicalize a `filters` JSON object from a player update.
 pub fn normalize_filters(value: std.json.Value, disabled: Vec<str>) -> FilterResult {
     if !(value is .Object) {
@@ -128,6 +135,19 @@ pub fn normalize_filters(value: std.json.Value, disabled: Vec<str>) -> FilterRes
                     }
                 }
             }
+        }
+        match value {
+            .Object { keys, .. } => {
+                for i in 0..keys.len() {
+                    let key: str = keys.get(i)
+                    if !is_builtin_filter(key) {
+                        for d in disabled {
+                            if key == d { offending.push(key.clone()) }
+                        }
+                    }
+                }
+            },
+            _ => (),
         }
         if !offending.is_empty() {
             let msg: str = "Following filters are disabled in the config: "
