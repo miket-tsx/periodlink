@@ -1,4 +1,10 @@
-# periodlink
+# periodlink — experimental / incomplete
+
+**Important:** this currently cannot connect to Discord voice channels or output
+audio. It is a Lavalink-protocol server prototype, not a production Lavalink
+replacement. It requires Blood `0.0.27+`; Blood's networking, audio, and voice
+APIs still need updates before real Discord voice playback can be implemented.
+YouTube/SoundCloud extraction and real audio decoding are also not implemented.
 
 periodlink is a small Lavalink v4-compatible audio control server written in
 [Blood](https://github.com/anomalyco/blood). It implements the v4 REST API,
