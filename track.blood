@@ -1,0 +1,160 @@
+namespace periodlink
+
+pub struct TrackInfo {
+    identifier: str,
+    is_seekable: bool,
+    author: str,
+    length: u64,
+    is_stream: bool,
+    position: u64,
+    title: str,
+    uri: Option<str>,
+    artwork_url: Option<str>,
+    isrc: Option<str>,
+    source_name: str,
+}
+
+pub fn TrackInfo.empty() -> TrackInfo {
+    TrackInfo {
+        identifier: "",
+        is_seekable: true,
+        author: "Unknown",
+        length: 0u64,
+        is_stream: false,
+        position: 0u64,
+        title: "",
+        uri: .None,
+        artwork_url: .None,
+        isrc: .None,
+        source_name: "",
+    }
+}
+
+fn push_utf(mut out: std.bytes.Bytes, text: str) {
+    let n: u64 = text.len
+    if n > 65535u64 { return }
+    out.push_u16_be(n.to_u16())
+    out.push_str(text)
+}
+
+fn push_nullable_utf(mut out: std.bytes.Bytes, value: Option<str>) {
+    match value {
+        Option.Some(text) => {
+            out.push_byte(1u8)
+            push_utf(mut out, text)
+        },
+        Option.None => out.push_byte(0u8),
+    }
+}
+
+/// Encode track info in the Lavalink v4 binary track format (version 3).
+pub fn encode_track(info: TrackInfo, source_detail: str) -> str {
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    payload.push_byte(3u8)
+    push_utf(mut payload, info.title)
+    push_utf(mut payload, info.author)
+    payload.push_u64_be(info.length)
+    push_utf(mut payload, info.identifier)
+    payload.push_byte(if info.is_stream { 1u8 } else { 0u8 })
+    push_nullable_utf(mut payload, info.uri)
+    push_nullable_utf(mut payload, info.artwork_url)
+    push_nullable_utf(mut payload, info.isrc)
+    push_utf(mut payload, info.source_name)
+    push_utf(mut payload, source_detail)
+    payload.push_u64_be(info.position)
+    let message: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload.len() + 4u64)
+    let body_len: u64 = payload.len()
+    let header: u32 = (body_len.to_u32() & 0x3FFFFFFFu32) | (1u32 << 30u32)
+    message.push_u32_be(header)
+    message.push_bytes(payload.view_of())
+    std.enc.base64_str(message.view_of(), std.enc.Base64.Standard)
+}
+
+priv fn read_utf(data: [u8], at: u64, limit: u64) -> Option<(str, u64)> {
+    if at + 2u64 > limit { return .None }
+    let n: u64 = read_u16_be(data, at).to_u64()
+    if at + 2u64 + n > limit { return .None }
+    let raw: [u8] = data[at + 2u64..at + 2u64 + n]
+    let text: str = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => return .None }
+    .Some((text, at + 2u64 + n))
+}
+
+priv fn read_nullable_utf(data: [u8], at: u64, limit: u64) -> Option<(Option<str>, u64)> {
+    if at >= limit { return .None }
+    let flag: u8 = data[at]
+    if flag == 0u8 { return .Some((.None, at + 1u64)) }
+    match (read_utf(data, at + 1u64, limit)) {
+        .Some((text, next)) => .Some((.Some(text), next)),
+        .None => .None,
+    }
+}
+
+/// Decode a base64 Lavalink track. Supports binary versions 1 through 3.
+pub fn decode_track(encoded: str) -> Option<TrackInfo> {
+    let bytes: Vec<u8> = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(encoded), std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    let raw: [u8] = bytes.view_of()
+    if raw.len < 5u64 { return .None }
+    let header: u32 = read_u32_be(raw, 0u64)
+    let versioned: bool = (header & (1u32 << 30u32)) != 0u32
+    let size: u64 = (header & 0x3FFFFFFFu32).to_u64()
+    let data_start: u64 = 4u64
+    let data_end: u64 = if data_start + size <= raw.len { data_start + size } else { raw.len }
+    let version: u8 = if versioned {
+        if data_start >= data_end { return .None }
+        raw[data_start]
+    } else {
+        1u8
+    }
+    let at: u64 = if versioned { data_start + 1u64 } else { data_start }
+    let .Some((title, next1)) = read_utf(raw, at, data_end) else { return .None }
+    at = next1
+    let .Some((author, next2)) = read_utf(raw, at, data_end) else { return .None }
+    at = next2
+    if at + 8u64 > data_end { return .None }
+    let length: u64 = read_u64_be(raw, at)
+    at += 8u64
+    let .Some((identifier, next3)) = read_utf(raw, at, data_end) else { return .None }
+    at = next3
+    if at >= data_end { return .None }
+    let is_stream: bool = raw[at] != 0u8
+    at += 1u64
+    let uri: Option<str> = .None
+    let artwork: Option<str> = .None
+    let isrc: Option<str> = .None
+    if version >= 2u8 {
+        let .Some((v, n)) = read_nullable_utf(raw, at, data_end) else { return .None }
+        uri = v
+        at = n
+    }
+    if version >= 3u8 {
+        let .Some((v, n)) = read_nullable_utf(raw, at, data_end) else { return .None }
+        artwork = v
+        at = n
+        let .Some((v2, n2)) = read_nullable_utf(raw, at, data_end) else { return .None }
+        isrc = v2
+        at = n2
+    }
+    let .Some((source_name, _next4)) = read_utf(raw, at, data_end) else { return .None }
+    let position: u64 = if data_end >= data_start + 8u64 {
+        read_u64_be(raw, data_end - 8u64)
+    } else {
+        0u64
+    }
+    .Some(TrackInfo {
+        identifier,
+        is_seekable: !is_stream,
+        author,
+        length,
+        is_stream,
+        position,
+        title,
+        uri,
+        artwork_url: artwork,
+        isrc,
+        source_name,
+    })
+}

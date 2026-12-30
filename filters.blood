@@ -1,0 +1,257 @@
+namespace periodlink
+
+pub struct FilterResult {
+    normalized: str,
+    error: Option<str>,
+}
+
+fn number_text(v: std.json.Value) -> Option<str> {
+    match v {
+        .Number { value } => .Some(value.text.clone()),
+        _ => .None,
+    }
+}
+
+fn get_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(found) {
+        .Some(found.to_owned())
+    } else {
+        .None
+    }
+}
+
+fn num_or(v: std.json.Value, default_text: str) -> Option<str> {
+    if v is .Null { return .Some(default_text.clone()) }
+    number_text(v)
+}
+
+fn field_num(obj: std.json.Value, key: str, default_text: str) -> Option<str> {
+    if get_field(obj, key) is .Some(found) {
+        num_or(found, default_text)
+    } else {
+        .Some(default_text.clone())
+    }
+}
+
+fn normalize_object_filter(value: std.json.Value, fields: Vec<str>, defaults: Vec<str>) -> Option<str> {
+    if value is .Null { return .Some("".clone()) }
+    if !(value is .Object) { return .None }
+    let w: Jw = Jw.new()
+    let i: u64 = 0u64
+    while i < fields.len() {
+        let key: str = fields[i].clone()
+        let def: str = defaults[i].clone()
+        if field_num(value, key.clone(), def) is .Some(text) {
+            if i > 0u64 { w.raw(",") }
+            w.str(key)
+            w.raw(":")
+            w.raw(text)
+        } else {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(w.finish())
+}
+
+fn push_object_field(mut w: Jw, count: u64, name: str, body: Option<str>) -> u64 {
+    if body is .Some(text) {
+        if !text.is_empty() {
+            if count > 0u64 { w.raw(",") }
+            w.str(name)
+            w.raw(":{")
+            w.raw(text)
+            w.raw("}")
+            return count + 1u64
+        }
+    }
+    count
+}
+
+fn normalize_equalizer(value: std.json.Value) -> Option<str> {
+    if value is .Null { return .None }
+    match value {
+        .List { items } => {
+            let w: Jw = Jw.new()
+            w.raw("[")
+            let first: bool = true
+            for idx in 0..items.len() {
+                let item: std.json.Value = items.get(idx)
+                if !(item is .Object) { return .None }
+                if !first { w.raw(",") }
+                first = false
+                w.raw("{")
+                w.str("band")
+                w.raw(":")
+                if get_field(item, "band") is .Some(b) {
+                    if number_text(b) is .Some(text) {
+                        w.raw(text)
+                    } else {
+                        return .None
+                    }
+                } else {
+                    return .None
+                }
+                w.raw(",")
+                w.str("gain")
+                w.raw(":")
+                if field_num(item, "gain", "1.0") is .Some(g) {
+                    w.raw(g)
+                } else {
+                    return .None
+                }
+                w.raw("}")
+            }
+            w.raw("]")
+            .Some(w.finish())
+        },
+        _ => .None,
+    }
+}
+
+fn invalid(message: str) -> FilterResult {
+    FilterResult { normalized: "{}".clone(), error: .Some(message.clone()) }
+}
+
+/// Validate and canonicalize a `filters` JSON object from a player update.
+pub fn normalize_filters(value: std.json.Value, disabled: Vec<str>) -> FilterResult {
+    if !(value is .Object) {
+        return invalid("Invalid filters object".clone())
+    }
+    if value is .Object {
+        let offending: Vec<str> = Vec.new<str>()
+        for name in all_filters() {
+            if value.get_view(name) is .Some(_) {
+                for d in disabled {
+                    if name == d {
+                        offending.push(name.clone())
+                    }
+                }
+            }
+        }
+        if !offending.is_empty() {
+            let msg: str = "Following filters are disabled in the config: "
+            let first: bool = true
+            for name in offending {
+                if !first { msg.push(", ") }
+                first = false
+                msg.push(name)
+            }
+            return invalid(msg)
+        }
+
+        let w: Jw = Jw.new()
+        w.raw("{")
+        let count: u64 = 0u64
+        if get_field(value, "volume") is .Some(v) {
+            if v is .Null {
+                // present but null behaves like an omitted volume filter
+            } else if number_text(v) is .Some(text) {
+                w.str("volume")
+                w.raw(":")
+                w.raw(text)
+                count += 1u64
+            } else {
+                return invalid("Invalid volume filter".clone())
+            }
+        }
+        if get_field(value, "equalizer") is .Some(v) {
+            if !(v is .Null) {
+                if normalize_equalizer(v) is .Some(eq) {
+                    if count > 0u64 { w.raw(",") }
+                    w.str("equalizer")
+                    w.raw(":")
+                    w.raw(eq)
+                    count += 1u64
+                } else {
+                    return invalid("Invalid equalizer filter".clone())
+                }
+            }
+        }
+        if get_field(value, "karaoke") is .Some(v) {
+            let fields: Vec<str> = vec_str(["level", "monoLevel", "filterBand", "filterWidth"])
+            let defs: Vec<str> = vec_str(["1.0", "1.0", "220.0", "100.0"])
+            let body: Option<str> = normalize_object_filter(v.clone(), fields, defs)
+            if body is .None && !(v is .Null) {
+                return invalid("Invalid karaoke filter".clone())
+            }
+            count = push_object_field(mut w, count, "karaoke".clone(), body)
+        }
+        if get_field(value, "timescale") is .Some(v) {
+            let fields: Vec<str> = vec_str(["speed", "pitch", "rate"])
+            let defs: Vec<str> = vec_str(["1.0", "1.0", "1.0"])
+            let body: Option<str> = normalize_object_filter(v.clone(), fields, defs)
+            if body is .None && !(v is .Null) {
+                return invalid("Invalid timescale filter".clone())
+            }
+            count = push_object_field(mut w, count, "timescale".clone(), body)
+        }
+        if get_field(value, "tremolo") is .Some(v) {
+            let fields: Vec<str> = vec_str(["frequency", "depth"])
+            let defs: Vec<str> = vec_str(["2.0", "0.5"])
+            let body: Option<str> = normalize_object_filter(v.clone(), fields, defs)
+            if body is .None && !(v is .Null) {
+                return invalid("Invalid tremolo filter".clone())
+            }
+            count = push_object_field(mut w, count, "tremolo".clone(), body)
+        }
+        if get_field(value, "vibrato") is .Some(v) {
+            let fields: Vec<str> = vec_str(["frequency", "depth"])
+            let defs: Vec<str> = vec_str(["2.0", "0.5"])
+            let body: Option<str> = normalize_object_filter(v.clone(), fields, defs)
+            if body is .None && !(v is .Null) {
+                return invalid("Invalid vibrato filter".clone())
+            }
+            count = push_object_field(mut w, count, "vibrato".clone(), body)
+        }
+        if get_field(value, "distortion") is .Some(v) {
+            let fields: Vec<str> = vec_str(["sinOffset", "sinScale", "cosOffset", "cosScale", "tanOffset", "tanScale", "offset", "scale"])
+            let defs: Vec<str> = vec_str(["0.0", "1.0", "0.0", "1.0", "0.0", "1.0", "0.0", "1.0"])
+            let body: Option<str> = normalize_object_filter(v.clone(), fields, defs)
+            if body is .None && !(v is .Null) {
+                return invalid("Invalid distortion filter".clone())
+            }
+            count = push_object_field(mut w, count, "distortion".clone(), body)
+        }
+        if get_field(value, "rotation") is .Some(v) {
+            let fields: Vec<str> = vec_str(["rotationHz"])
+            let defs: Vec<str> = vec_str(["0.0"])
+            let body: Option<str> = normalize_object_filter(v.clone(), fields, defs)
+            if body is .None && !(v is .Null) {
+                return invalid("Invalid rotation filter".clone())
+            }
+            count = push_object_field(mut w, count, "rotation".clone(), body)
+        }
+        if get_field(value, "channelMix") is .Some(v) {
+            let fields: Vec<str> = vec_str(["leftToLeft", "leftToRight", "rightToLeft", "rightToRight"])
+            let defs: Vec<str> = vec_str(["1.0", "0.0", "0.0", "1.0"])
+            let body: Option<str> = normalize_object_filter(v.clone(), fields, defs)
+            if body is .None && !(v is .Null) {
+                return invalid("Invalid channelMix filter".clone())
+            }
+            count = push_object_field(mut w, count, "channelMix".clone(), body)
+        }
+        if get_field(value, "lowPass") is .Some(v) {
+            let fields: Vec<str> = vec_str(["smoothing"])
+            let defs: Vec<str> = vec_str(["20.0"])
+            let body: Option<str> = normalize_object_filter(v.clone(), fields, defs)
+            if body is .None && !(v is .Null) {
+                return invalid("Invalid lowPass filter".clone())
+            }
+            count = push_object_field(mut w, count, "lowPass".clone(), body)
+        }
+        w.raw("}")
+        let _ = count
+        FilterResult { normalized: w.finish(), error: .None }
+    } else {
+        invalid("Invalid filters object".clone())
+    }
+}
+
+fn vec_str(items: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for item in items {
+        out.push(item.clone())
+    }
+    out
+}

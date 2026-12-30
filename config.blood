@@ -1,0 +1,162 @@
+namespace periodlink
+
+pub fn all_filters() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("volume".clone())
+    v.push("equalizer".clone())
+    v.push("karaoke".clone())
+    v.push("timescale".clone())
+    v.push("tremolo".clone())
+    v.push("vibrato".clone())
+    v.push("distortion".clone())
+    v.push("rotation".clone())
+    v.push("channelMix".clone())
+    v.push("lowPass".clone())
+    v
+}
+
+fn all_sources() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("youtube".clone())
+    v.push("bandcamp".clone())
+    v.push("soundcloud".clone())
+    v.push("twitch".clone())
+    v.push("vimeo".clone())
+    v.push("http".clone())
+    v.push("local".clone())
+    v
+}
+
+pub struct Config {
+    port: u16,
+    address: str,
+    password: str,
+    source_http: bool,
+    source_local: bool,
+    source_names: Vec<str>,
+    disabled_filters: Vec<str>,
+    player_update_interval_sec: i64,
+    resume_timeout_sec: i64,
+}
+
+pub fn Config.default() -> Config {
+    let sources: Vec<str> = Vec.new<str>()
+    for s in all_sources() {
+        if s != "local" { sources.push(s.clone()) }
+    }
+    Config {
+        port: 2333u16,
+        address: "0.0.0.0".clone(),
+        password: "youshallnotpass".clone(),
+        source_http: true,
+        source_local: false,
+        source_names: sources,
+        disabled_filters: Vec.new<str>(),
+        player_update_interval_sec: 5i64,
+        resume_timeout_sec: 60i64,
+    }
+}
+
+fn scalar_bool(doc: yaml.Doc, id: yaml.NodeId) -> Option<bool> {
+    let raw: Option<str> = doc.as_str(id)
+    if raw is .Some(v) {
+        let t: str = ascii_lower(v.trim())
+        if t == "true" || t == "yes" || t == "on" || t == "1" {
+            return .Some(true)
+        }
+        if t == "false" || t == "no" || t == "off" || t == "0" {
+            return .Some(false)
+        }
+    }
+    .None
+}
+
+/// Parse an application.yml document into the server configuration.
+///
+/// Unknown keys are ignored so configs written for upstream Lavalink keep working.
+pub fn parse_config(text: str) -> Option<Config> {
+    let doc: yaml.Doc = try {
+        yaml.parse(text)?
+    } catch {
+        _ => return .None,
+    }
+    let root: yaml.NodeId = match (doc.root_id()) {
+        .Some(id) => id,
+        .None => return .None,
+    }
+    let cfg: Config = Config.default()
+
+    if doc.get(root, "server") is .Some(server) {
+        if doc.get(server, "port") is .Some(n) {
+            if doc.as_str(n) is .Some(v) {
+                let parsed: Option<u64> = try {
+                    .Some(std.text.parse_u64(v.trim())?)
+                } catch {
+                    _ => .None,
+                }
+                if parsed is .Some(port) && port > 0u64 && port <= 65535u64 { cfg.port = port.to_u16() }
+            }
+        }
+        if doc.get(server, "address") is .Some(n) {
+            if doc.as_str(n) is .Some(v) {
+                cfg.address = v.trim().clone()
+            }
+        }
+    }
+
+    if doc.get(root, "lavalink") is .Some(lavalink) {
+        if doc.get(lavalink, "server") is .Some(server) {
+            if doc.get(server, "password") is .Some(n) {
+                if doc.as_str(n) is .Some(v) {
+                    cfg.password = v.clone()
+                }
+            }
+            if doc.get(server, "playerUpdateInterval") is .Some(n) {
+                if doc.as_str(n) is .Some(v) {
+                    let parsed: Option<i64> = try {
+                        .Some(std.text.parse_i64(v.trim())?)
+                    } catch {
+                        _ => .None,
+                    }
+                    if parsed is .Some(iv) && iv > 0i64 { cfg.player_update_interval_sec = iv }
+                }
+            }
+            if doc.get(server, "resumeTimeout") is .Some(n) {
+                if doc.as_str(n) is .Some(v) {
+                    let parsed: Option<i64> = try {
+                        .Some(std.text.parse_i64(v.trim())?)
+                    } catch {
+                        _ => .None,
+                    }
+                    if parsed is .Some(iv) && iv > 0i64 { cfg.resume_timeout_sec = iv }
+                }
+            }
+            if doc.get(server, "sources") is .Some(sources) {
+                let names: Vec<str> = Vec.new<str>()
+                for s in all_sources() {
+                    let enabled: bool = s != "local"
+                    let on: bool = enabled
+                    if doc.get(sources, s) is .Some(n) {
+                        if scalar_bool(doc, n) is .Some(b) { on = b }
+                    }
+                    if s == "http" { cfg.source_http = on }
+                    if s == "local" { cfg.source_local = on }
+                    if on { names.push(s.clone()) }
+                }
+                cfg.source_names = names
+            }
+            if doc.get(server, "filters") is .Some(filters) {
+                let disabled: Vec<str> = Vec.new<str>()
+                for name in all_filters() {
+                    if doc.get(filters, name) is .Some(n) {
+                        if scalar_bool(doc, n) is .Some(b) {
+                            if !b { disabled.push(name.clone()) }
+                        }
+                    }
+                }
+                cfg.disabled_filters = disabled
+            }
+        }
+    }
+    .Some(cfg)
+}

@@ -1,0 +1,269 @@
+namespace periodlink
+
+/// Escape a string for embedding in a JSON string literal.
+pub fn json_escape(input: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(input.len + 8u64)
+    for i: u64 in 0..input.len {
+        let c: u8 = input.byte(i)
+        if c == 34u8 {
+            b.push_str("\\\"")
+        } else if c == 92u8 {
+            b.push_str("\\\\")
+        } else if c == 10u8 {
+            b.push_str("\\n")
+        } else if c == 13u8 {
+            b.push_str("\\r")
+        } else if c == 9u8 {
+            b.push_str("\\t")
+        } else if c < 32u8 {
+            b.push_str("\\u00")
+            b.push_byte(hex_digit((c >> 4u8) & 15u8))
+            b.push_byte(hex_digit(c & 15u8))
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.into_str() ?? ""
+}
+
+priv fn hex_digit(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+/// Small JSON writer. Output is compact, matching Lavalink's wire format.
+pub struct Jw {
+    s: str,
+}
+
+pub fn Jw.new() -> Jw {
+    Jw { s: "" }
+}
+
+pub fn Jw.raw(mut w: Jw, text: str) {
+    w.s.push(text)
+}
+
+pub fn Jw.ch(mut w: Jw, c: str) {
+    w.s.push(c)
+}
+
+pub fn Jw.str(mut w: Jw, value: str) {
+    w.s.push("\"")
+    w.s.push(json_escape(value))
+    w.s.push("\"")
+}
+
+pub fn Jw.key(mut w: Jw, name: str) {
+    w.str(name)
+    w.s.push(":")
+}
+
+pub fn Jw.u64(mut w: Jw, value: u64) {
+    w.s.push_u64(value)
+}
+
+pub fn Jw.i64(mut w: Jw, value: i64) {
+    w.s.push_i64(value)
+}
+
+pub fn Jw.f64(mut w: Jw, value: f64) {
+    w.s.push(std.text.show(value))
+}
+
+pub fn Jw.bool(mut w: Jw, value: bool) {
+    if value { w.s.push("true") } else { w.s.push("false") }
+}
+
+pub fn Jw.null(mut w: Jw) {
+    w.s.push("null")
+}
+
+pub fn Jw.opt_str(mut w: Jw, value: Option<str>) {
+    if value is .Some(v) {
+        w.str(v)
+    } else {
+        w.null()
+    }
+}
+
+pub fn Jw.finish(move w: Jw) -> str {
+    w.s
+}
+
+pub fn index_of(s: str, needle: str) -> Option<u64> {
+    try {
+        .Some(s.find(needle)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+/// Percent-decode a URL query component (`+` becomes a space).
+pub fn url_decode(input: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(input.len)
+    let i: u64 = 0u64
+    while i < input.len {
+        let c: u8 = input.byte(i)
+        if c == 43u8 {
+            b.push_byte(32u8)
+            i += 1u64
+        } else if c == 37u8 && i + 2u64 < input.len {
+            let h1: Option<u8> = std.enc.hex_nibble(input.byte(i + 1u64))
+            let h2: Option<u8> = std.enc.hex_nibble(input.byte(i + 2u64))
+            if h1 is .Some(a) && h2 is .Some(d) {
+                b.push_byte((a << 4u8) | d)
+                i += 3u64
+            } else {
+                b.push_byte(c)
+                i += 1u64
+            }
+        } else {
+            b.push_byte(c)
+            i += 1u64
+        }
+    }
+    b.into_str_lossy()
+}
+
+/// Value of `name` in a raw URL query string.
+pub fn query_value(query: str, name: str) -> Option<str> {
+    if query.is_empty() { return .None }
+    let parts: Vec<str> = query.split("&")
+    for part in parts {
+        let eq: Option<u64> = index_of(part, "=")
+        if eq is .Some(at) {
+            let k: str = part[0u64..at]
+            if k == name {
+                return .Some(url_decode(part[at + 1u64..part.len]))
+            }
+        } else if part == name {
+            return .Some("")
+        }
+    }
+    .None
+}
+
+/// Find the first occurrence of `needle` in bytes, returning its offset.
+pub fn find_bytes(haystack: [u8], needle: [u8]) -> Option<u64> {
+    if needle.len == 0u64 { return .Some(0u64) }
+    if haystack.len < needle.len { return .None }
+    let limit: u64 = haystack.len - needle.len + 1u64
+    let i: u64 = 0u64
+    while i < limit {
+        let ok: bool = true
+        let j: u64 = 0u64
+        while j < needle.len {
+            if haystack[i + j] != needle[j] {
+                break
+            }
+            j += 1u64
+        }
+        if j == needle.len { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn find_bytes_from(haystack: [u8], needle: [u8], start: u64) -> Option<u64> {
+    if start >= haystack.len { return .None }
+    let found: Option<u64> = find_bytes(haystack[start..haystack.len], needle)
+    if found is .Some(at) { .Some(at + start) } else { .None }
+}
+
+pub fn read_u16_be(data: [u8], at: u64) -> u16 {
+    ((data[at].to_u16()) << 8u16) | data[at + 1u64].to_u16()
+}
+
+pub fn read_u32_be(data: [u8], at: u64) -> u32 {
+    (data[at].to_u32() << 24u32) | (data[at + 1u64].to_u32() << 16u32)
+        | (data[at + 2u64].to_u32() << 8u32) | data[at + 3u64].to_u32()
+}
+
+pub fn read_u64_be(data: [u8], at: u64) -> u64 {
+    (data[at].to_u64() << 56u64) | (data[at + 1u64].to_u64() << 48u64)
+        | (data[at + 2u64].to_u64() << 40u64) | (data[at + 3u64].to_u64() << 32u64)
+        | (data[at + 4u64].to_u64() << 24u64) | (data[at + 5u64].to_u64() << 16u64)
+        | (data[at + 6u64].to_u64() << 8u64) | data[at + 7u64].to_u64()
+}
+
+pub fn read_u32_le(data: [u8], at: u64) -> u32 {
+    data[at].to_u32() | (data[at + 1u64].to_u32() << 8u32)
+        | (data[at + 2u64].to_u32() << 16u32) | (data[at + 3u64].to_u32() << 24u32)
+}
+
+pub fn read_u64_le(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() | (data[at + 1u64].to_u64() << 8u64)
+        | (data[at + 2u64].to_u64() << 16u64) | (data[at + 3u64].to_u64() << 24u64)
+        | (data[at + 4u64].to_u64() << 32u64) | (data[at + 5u64].to_u64() << 40u64)
+        | (data[at + 6u64].to_u64() << 48u64) | (data[at + 7u64].to_u64() << 56u64)
+}
+
+pub fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    for i: u64 in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn bytes_starts_with(a: [u8], prefix: [u8]) -> bool {
+    if a.len < prefix.len { return false }
+    bytes_equal(a[0..prefix.len], prefix)
+}
+
+/// Last path component of a URL or file path, without query string.
+pub fn path_basename(path: str) -> str {
+    let cut: u64 = path.len
+    let q: Option<u64> = index_of(path, "?")
+    if q is .Some(i) { cut = i }
+    let end: u64 = cut
+    let start: u64 = 0u64
+    let i: u64 = cut
+    while i > 0u64 {
+        let c: u8 = path.byte(i - 1u64)
+        if c == 47u8 || c == 92u8 {
+            break
+        }
+        i -= 1u64
+    }
+    start = i
+    if end <= start { return "unknown" }
+    path[start..end].clone()
+}
+
+pub fn strip_extension(name: str) -> str {
+    let dot: Option<u64> = index_of(name, ".")
+    if dot is .Some(i) {
+        if i > 0u64 { return name[0..i].clone() }
+    }
+    name.clone()
+}
+
+pub fn extension_of(name: str) -> str {
+    let dot: Option<u64> = index_of(name, ".")
+    if dot is .Some(i) {
+        return name[i + 1u64..name.len].clone()
+    }
+    ""
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len)
+    for i: u64 in 0..s.len {
+        let c: u8 = s.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.into_str() ?? ""
+}
+
+pub fn is_blank(s: str) -> bool {
+    for i: u64 in 0..s.len {
+        let c: u8 = s.byte(i)
+        if c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8 { return false }
+    }
+    true
+}
