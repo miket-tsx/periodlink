@@ -1,0 +1,50 @@
+namespace periodlink
+
+test "decodes the Lavalink v4 sample track" {
+    let sample: str = "QAAAjQIAJVJpY2sgQXN0bGV5IC0gTmV2ZXIgR29ubmEgR2l2ZSBZb3UgVXAADlJpY2tBc3RsZXlWRVZPAAAAAAADPCAAC2RRdzR3OVdnWGNRAAEAK2h0dHBzOi8vd3d3LnlvdXR1YmUuY29tL3dhdGNoP3Y9ZFF3NHc5V2dYY1EAB3lvdXR1YmUAAAAAAAAAAA=="
+    let decoded: Option<TrackInfo> = decode_track(sample)
+    let .Some(info) = decoded else { assert false
+        return }
+    assert info.title == "Rick Astley - Never Gonna Give You Up"
+    assert info.author == "RickAstleyVEVO"
+    assert info.identifier == "dQw4w9WgXcQ"
+    assert info.length == 212000u64
+    assert info.is_stream == false
+    assert info.is_seekable == true
+    assert info.source_name == "youtube"
+    let .Some(u) = info.uri else { assert false
+        return }
+    assert u == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    assert info.artwork_url is .None
+    assert info.isrc is .None
+    assert info.position == 0u64
+}
+
+test "round-trips an http track through the binary codec" {
+    let info: TrackInfo = TrackInfo {
+        identifier: "https://example.com/song.mp3",
+        is_seekable: true,
+        author: "Example",
+        length: 123000u64,
+        is_stream: false,
+        position: 0u64,
+        title: "Song \"One\"",
+        uri: .Some("https://example.com/song.mp3"),
+        artwork_url: .None,
+        isrc: .Some("USRC17607839"),
+        source_name: "http",
+    }
+    let encoded: str = encode_track(info, "mp3")
+    let back: Option<TrackInfo> = decode_track(encoded)
+    let .Some(out) = back else { assert false
+        return }
+    assert out.title == "Song \"One\""
+    assert out.author == "Example"
+    assert out.length == 123000u64
+    assert out.identifier == "https://example.com/song.mp3"
+    assert out.is_seekable == true
+    assert out.source_name == "http"
+    let .Some(isrc) = out.isrc else { assert false
+        return }
+    assert isrc == "USRC17607839"
+}

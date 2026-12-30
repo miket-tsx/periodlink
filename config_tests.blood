@@ -1,0 +1,26 @@
+namespace periodlink
+
+test "configuration defaults match Lavalink server defaults" {
+    let cfg: Config = Config.default()
+    assert cfg.port == 2333u16
+    assert cfg.address == "0.0.0.0"
+    assert cfg.password == "youshallnotpass"
+    assert cfg.source_http
+    assert !cfg.source_local
+    assert cfg.player_update_interval_sec == 5i64
+    assert cfg.resume_timeout_sec == 60i64
+}
+
+test "configuration reads server and source overrides" {
+    let cfg: Option<Config> = parse_config(
+        "server:\n  port: 2444\n  address: 127.0.0.1\nlavalink:\n  server:\n    password: secret\n    sources:\n      http: false\n      local: true\n"
+    )
+    let .Some(out) = cfg else { assert false
+        return
+    }
+    assert out.port == 2444u16
+    assert out.address == "127.0.0.1"
+    assert out.password == "secret"
+    assert !out.source_http
+    assert out.source_local
+}

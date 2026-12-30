@@ -1,0 +1,20 @@
+namespace periodlink
+
+test "filters receive protocol defaults" {
+    let value: std.json.Value = std.json.Value.parse("{\"karaoke\":{},\"timescale\":{\"pitch\":1.2}}")?
+    let result: FilterResult = normalize_filters(value, Vec.new<str>())
+    assert result.error is .None
+    assert result.normalized == "{\"karaoke\":{\"level\":1.0,\"monoLevel\":1.0,\"filterBand\":220.0,\"filterWidth\":100.0},\"timescale\":{\"speed\":1.0,\"pitch\":1.2,\"rate\":1.0}}"
+}
+
+test "disabled filters are rejected" {
+    let value: std.json.Value = std.json.Value.parse("{\"volume\":0.5}")?
+    let disabled: Vec<str> = Vec.new<str>()
+    disabled.push("volume")
+    let result: FilterResult = normalize_filters(value, disabled)
+    if result.error is .Some(message) {
+        assert message == "Following filters are disabled in the config: volume"
+    } else {
+        assert false
+    }
+}
