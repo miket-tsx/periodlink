@@ -1,0 +1,529 @@
+namespace periodlink
+
+fn make_session_id(mut app: AppState) -> str {
+    let id: str = "periodlink-"
+    id.push_u64(app.next_session_id)
+    app.next_session_id += 1u64
+    id
+}
+
+fn body_root(body: str) -> Option<std.json.Value> {
+    try {
+        .Some(std.json.Value.parse(body)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+fn root_field(root: std.json.Value, name: str) -> Option<std.json.Value> {
+    if root.get_view(name) is .Some(v) { .Some(v.to_owned()) } else { .None }
+}
+
+fn field_str(root: std.json.Value, name: str) -> Option<str> {
+    if root_field(root, name) is .Some(v) { v.as_str() } else { .None }
+}
+
+fn field_i64(root: std.json.Value, name: str) -> Option<i64> {
+    if root_field(root, name) is .Some(v) { v.as_i64() } else { .None }
+}
+
+fn field_bool(root: std.json.Value, name: str) -> Option<bool> {
+    if root_field(root, name) is .Some(v) { v.as_bool() } else { .None }
+}
+
+fn field_present(root: std.json.Value, name: str) -> bool {
+    root.get_view(name) is .Some(_)
+}
+
+fn user_data_from(root: std.json.Value) -> str {
+    if root_field(root, "userData") is .Some(v) {
+        return std.json.Value.encode(v)
+    }
+    "{}"
+}
+
+fn update_track_value(root: std.json.Value) -> Option<std.json.Value> {
+    if root_field(root, "track") is .Some(track) {
+        return .Some(track)
+    }
+    .None
+}
+
+fn track_field(track: std.json.Value, name: str) -> Option<std.json.Value> {
+    if track.get_view(name) is .Some(v) { .Some(v.to_owned()) } else { .None }
+}
+
+fn track_string(track: std.json.Value, name: str) -> Option<str> {
+    if track_field(track, name) is .Some(v) { v.as_str() } else { .None }
+}
+
+fn track_user_data(track: std.json.Value) -> str {
+    if track_field(track, "userData") is .Some(v) { std.json.Value.encode(v) } else { "{}" }
+}
+
+fn load_from_update(root: std.json.Value, cfg: Config) -> (bool, Option<TrackEntry>, Option<str>) needs { std.sys.Fs } {
+    let has_encoded: bool = field_present(root, "encodedTrack")
+    let has_identifier: bool = field_present(root, "identifier")
+    let track_value: Option<std.json.Value> = update_track_value(root)
+    if track_value is .Some(track) {
+        let encoded_in_track: bool = track_field(track, "encoded") is .Some(_)
+        let identifier_in_track: bool = track_field(track, "identifier") is .Some(_)
+        if encoded_in_track && identifier_in_track {
+            return (true, .None, .Some("Cannot specify both encodedTrack and identifier"))
+        }
+        if encoded_in_track {
+            if track_string(track, "encoded") is .Some(encoded) {
+                if decode_track(encoded) is .Some(info) {
+                    return (true, .Some(TrackEntry { info, detail: "native".clone(), user_data: track_user_data(track) }), .None)
+                }
+                return (true, .None, .Some("Failed to decode track"))
+            }
+            return (true, .None, .None)
+        }
+        if identifier_in_track {
+            if track_string(track, "identifier") is .Some(identifier) {
+                return load_identifier_entry(identifier, track_user_data(track), cfg)
+            }
+            return (true, .None, .Some("No matches found for identifier"))
+        }
+        return (false, .None, .None)
+    }
+    if has_encoded && has_identifier {
+        return (true, .None, .Some("Cannot specify both encodedTrack and identifier"))
+    }
+    if has_encoded {
+        if field_str(root, "encodedTrack") is .Some(encoded) {
+            if decode_track(encoded) is .Some(info) {
+                return (true, .Some(TrackEntry { info, detail: "native".clone(), user_data: "{}" }), .None)
+            }
+            return (true, .None, .Some("Failed to decode track"))
+        }
+        return (true, .None, .None)
+    }
+    if has_identifier {
+        if field_str(root, "identifier") is .Some(identifier) {
+            return load_identifier_entry(identifier, "{}".clone(), cfg)
+        }
+        return (true, .None, .Some("No matches found for identifier"))
+    }
+    (false, .None, .None)
+}
+
+fn load_identifier_entry(identifier: str, move user_data: str, cfg: Config) -> (bool, Option<TrackEntry>, Option<str>) needs { std.sys.Fs } {
+    let source_cfg: SourceConfig = SourceConfig { http: cfg.source_http, local: cfg.source_local }
+    match load_identifier(identifier, source_cfg) {
+        .Track { loaded } => (true, .Some(TrackEntry { info: loaded.info, detail: loaded.detail, user_data }), .None),
+        .Empty => {
+            if identifier.starts_with("ytsearch:") || identifier.starts_with("ytmsearch:")
+                || identifier.starts_with("scsearch:") || identifier.starts_with("spsearch:")
+            {
+                (true, .None, .Some("No matches found for identifier"))
+            } else {
+                (true, .None, .Some("No matches found for identifier"))
+            }
+        },
+        .Failed { message } => (true, .None, .Some(message)),
+    }
+}
+
+fn apply_player_update(mut app: AppState, si: u64, guild: str, req: HttpRequest, now_ns: u64, wall_ms: i64) -> (u16, str) needs { std.sys.Fs } {
+    let root: std.json.Value = match body_root(req.body) {
+        .Some(v) => v,
+        .None => return (400u16, error_body(400u16, "Invalid JSON", req.path, wall_ms)),
+    }
+    if !(root is .Object) {
+        return (400u16, error_body(400u16, "Invalid JSON", req.path, wall_ms))
+    }
+
+    let track_field_present: bool = field_present(root, "track")
+    let legacy_track_present: bool = field_present(root, "encodedTrack") || field_present(root, "identifier")
+    if track_field_present && legacy_track_present {
+        return (400u16, error_body(400u16, "Cannot specify both track and encodedTrack/identifier", req.path, wall_ms))
+    }
+    if track_field_present {
+        if root_field(root, "track") is .Some(track) && track is .Object {
+            if track_field(track, "encoded") is .Some(_) && track_field(track, "identifier") is .Some(_) {
+                return (400u16, error_body(400u16, "Cannot specify both encodedTrack and identifier", req.path, wall_ms))
+            }
+        }
+    } else if field_present(root, "encodedTrack") && field_present(root, "identifier") {
+        return (400u16, error_body(400u16, "Cannot specify both encodedTrack and identifier", req.path, wall_ms))
+    }
+
+    if root_field(root, "filters") is .Some(filters) {
+        let normalized: FilterResult = normalize_filters(filters, app.cfg.disabled_filters)
+        if normalized.error is .Some(message) {
+            return (400u16, error_body(400u16, message, req.path, wall_ms))
+        }
+    }
+    if root_field(root, "voice") is .Some(voice) {
+        let bad: bool = if voice is .Object {
+            let token: str = if voice.get_view("token") is .Some(v) { v.as_str() ?? "" } else { "" }
+            let endpoint: str = if voice.get_view("endpoint") is .Some(v) { v.as_str() ?? "" } else { "" }
+            let session_id: str = if voice.get_view("sessionId") is .Some(v) { v.as_str() ?? "" } else { "" }
+            let channel_id: str = if voice.get_view("channelId") is .Some(v) { v.as_str() ?? "" } else { "" }
+            is_blank(token) || is_blank(endpoint) || is_blank(session_id) || is_blank(channel_id)
+        } else { true }
+        if bad {
+            return (400u16, error_body(400u16, "token, endpoint, sessionId and channelId must be provided in voice state", req.path, wall_ms))
+        }
+    }
+    if field_present(root, "endTime") {
+        if field_i64(root, "endTime") is .Some(end_time) && end_time <= 0i64 {
+            return (400u16, error_body(400u16, "End time must be greater than 0", req.path, wall_ms))
+        }
+    }
+
+    let player_index: u64 = get_or_create_player(mut app, si, guild.clone(), now_ns)
+    let no_replace: bool = query_bool(req.query, "noReplace")
+    let has_new_track: bool = track_field_present || legacy_track_present
+    let old_track: Option<TrackEntry> = option_clone_track(app.sessions[si].players[player_index].track)
+    let loaded: (bool, Option<TrackEntry>, Option<str>) = load_from_update(root, app.cfg)
+    if loaded.2 is .Some(message) {
+        return (400u16, error_body(400u16, message, req.path, wall_ms))
+    }
+    if no_replace && has_new_track && old_track is .Some(_) {
+        return (200u16, player_json(app.sessions[si].players[player_index], now_ns, wall_ms))
+    }
+
+    let p: Player = Player.duplicate(app.sessions[si].players[player_index])
+    if root_field(root, "voice") is .Some(voice) {
+        if voice.get_view("token") is .Some(v) { p.voice.token = v.as_str() ?? "" }
+        if voice.get_view("endpoint") is .Some(v) { p.voice.endpoint = v.as_str() ?? "" }
+        if voice.get_view("sessionId") is .Some(v) { p.voice.session_id = v.as_str() ?? "" }
+        if voice.get_view("channelId") is .Some(v) { p.voice.channel_id = v.as_str() }
+        p.connected = true
+        p.ping = 0
+    }
+    if field_i64(root, "volume") is .Some(volume) {
+        if volume < 0i64 || volume > 1000i64 {
+            return (400u16, error_body(400u16, "Volume must be between 0 and 1000", req.path, wall_ms))
+        }
+        p.volume = volume
+    }
+    if !has_new_track {
+        if field_bool(root, "paused") is .Some(paused) { p.paused = paused }
+        if field_i64(root, "position") is .Some(position) {
+            p.position_ms = if position < 0i64 { 0i64 } else { position }
+            p.base_mono_ns = now_ns
+        }
+        if field_i64(root, "endTime") is .Some(end_time) { p.end_time = .Some(end_time) }
+        if root_field(root, "endTime") is .Some(v) && v is .Null { p.end_time = .None }
+    }
+    if root_field(root, "filters") is .Some(filters) {
+        let normalized: FilterResult = normalize_filters(filters, app.cfg.disabled_filters)
+        p.filters = normalized.normalized
+        if app.sessions[si].attached_conn is .Some(_) {
+            let msg: str = player_update_json(p, now_ns, wall_ms)
+            app.sessions[si].queue.push(msg)
+        }
+    }
+    if has_new_track {
+        if loaded.1 is .Some(new_entry) {
+            if old_track is .Some(old) {
+                app.sessions[si].queue.push(track_end_event(guild.clone(), old, current_position(p, now_ns), "replaced"))
+            }
+            p.track = .Some(new_entry)
+            p.position_ms = field_i64(root, "position") ?? 0i64
+            if p.position_ms < 0i64 { p.position_ms = 0i64 }
+            p.base_mono_ns = now_ns
+            p.end_time = if field_i64(root, "endTime") is .Some(e) { .Some(e) } else { .None }
+            p.paused = field_bool(root, "paused") ?? false
+            let entry: TrackEntry = match p.track { .Some(v) => v, .None => return (500u16, error_body(500u16, "Internal error", req.path, wall_ms)) }
+            app.sessions[si].queue.push(track_start_event(guild.clone(), entry, p.position_ms))
+        } else if has_new_track {
+            if old_track is .Some(old) {
+                app.sessions[si].queue.push(track_end_event(guild.clone(), old, current_position(p, now_ns), "stopped"))
+            }
+            p.track = .None
+            p.position_ms = 0
+            p.end_time = .None
+        }
+    }
+    app.sessions[si].players[player_index] = p
+    (200u16, player_json(app.sessions[si].players[player_index], now_ns, wall_ms))
+}
+
+fn option_clone_track(v: Option<TrackEntry>) -> Option<TrackEntry> {
+    if v is .Some(t) { .Some(TrackEntry.duplicate(t)) } else { .None }
+}
+
+fn rest_request(mut app: AppState, req: HttpRequest, now_ns: u64, wall_ms: i64) -> (u16, Option<str>, str) needs { std.sys.Fs } {
+    let parts: Vec<str> = path_segments(req.path)
+    if req.method == "GET" && req.path == "/version" {
+        return (200u16, .Some("text/plain".clone()), "4.0.0-periodlink".clone())
+    }
+    if req.method == "GET" && req.path == "/v4/info" {
+        return (200u16, .Some("application/json".clone()), info_json(app.cfg))
+    }
+    if req.method == "GET" && req.path == "/v4/stats" {
+        return (200u16, .Some("application/json".clone()), stats_json(app, false, .None, now_ns, wall_ms))
+    }
+    if req.method == "GET" && req.path == "/v4/routeplanner/status" {
+        return (204u16, .None, "".clone())
+    }
+    if parts.len() >= 3u64 && parts[0] == "v4" && parts[1] == "routeplanner" && parts[2] == "free" {
+        return (500u16, .Some("application/json".clone()), error_body(500u16, "Can't access disabled route planner", req.path, wall_ms))
+    }
+    if req.method == "GET" && req.path == "/v4/loadtracks" {
+        let identifier: str = query_value(req.query, "identifier") ?? ""
+        let source_cfg: SourceConfig = SourceConfig { http: app.cfg.source_http, local: app.cfg.source_local }
+        let result: LoadResult = match load_identifier(identifier, source_cfg) {
+            .Track { loaded } => LoadResult.Track { loaded },
+            .Empty => LoadResult.Empty,
+            .Failed { message } => LoadResult.Failed { message },
+        }
+        return (200u16, .Some("application/json".clone()), load_result_json(result))
+    }
+    if req.path == "/v4/decodetrack" && req.method == "GET" {
+        let encoded: str = query_value(req.query, "encodedTrack") ?? query_value(req.query, "track") ?? ""
+        if decode_track(encoded) is .Some(info) {
+            return (200u16, .Some("application/json".clone()), loaded_track_json(info, "native", "{}"))
+        }
+        return (400u16, .Some("application/json".clone()), error_body(400u16, "No track to decode provided", req.path, wall_ms))
+    }
+    if req.path == "/v4/decodetracks" && req.method == "POST" {
+        let parsed: Option<std.json.Value> = body_root(req.body)
+        if parsed is .Some(root) && root is .List {
+            let w: Jw = Jw.new()
+            w.raw("[")
+            let first: bool = true
+            match root {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        let value: std.json.Value = items.get(i)
+                        if value.as_str() is .Some(encoded) && decode_track(encoded) is .Some(info) {
+                            if !first { w.raw(",") }
+                            first = false
+                            w.raw(loaded_track_json(info, "native", "{}"))
+                        }
+                    }
+                },
+                _ => (),
+            }
+            w.raw("]")
+            return (200u16, .Some("application/json".clone()), w.finish())
+        }
+        return (400u16, .Some("application/json".clone()), error_body(400u16, "No tracks to decode provided", req.path, wall_ms))
+    }
+    if parts.len() >= 3u64 && parts[0] == "v4" && parts[1] == "sessions" {
+        let sid: str = parts[2].clone()
+        let session_idx: Option<u64> = find_session_index(app, sid)
+        if session_idx is .None {
+            return (404u16, .Some("application/json".clone()), error_body(404u16, "Session not found", req.path, wall_ms))
+        }
+        let si: u64 = match session_idx { .Some(v) => v, .None => 0u64 }
+        if parts.len() == 3u64 && req.method == "PATCH" {
+            if body_root(req.body) is .Some(root) {
+                if field_bool(root, "resuming") is .Some(value) { app.sessions[si].resumable = value }
+                if field_i64(root, "timeout") is .Some(value) {
+                    if value <= 0i64 { return (400u16, .Some("application/json".clone()), error_body(400u16, "Timeout must be greater than 0", req.path, wall_ms)) }
+                    app.sessions[si].timeout_sec = value
+                }
+            }
+            return (200u16, .Some("application/json".clone()), session_json(app.sessions[si]))
+        }
+        if parts.len() >= 4u64 && parts[3] == "players" {
+            if parts.len() == 4u64 && req.method == "GET" {
+                let w: Jw = Jw.new()
+                w.raw("[")
+                for i in 0..app.sessions[si].players.len() {
+                    if i > 0u64 { w.raw(",") }
+                    w.raw(player_json(app.sessions[si].players[i], now_ns, wall_ms))
+                }
+                w.raw("]")
+                return (200u16, .Some("application/json".clone()), w.finish())
+            }
+            if parts.len() >= 5u64 {
+                let guild: str = parts[4].clone()
+                if req.method == "GET" {
+                    if find_player_index(app.sessions[si], guild) is .Some(pi) {
+                        return (200u16, .Some("application/json".clone()), player_json(app.sessions[si].players[pi], now_ns, wall_ms))
+                    }
+                    return (404u16, .Some("application/json".clone()), error_body(404u16, "Player not found", req.path, wall_ms))
+                }
+                if req.method == "DELETE" {
+                    if find_player_index(app.sessions[si], guild) is .Some(pi) {
+                        let _ = app.sessions[si].players.try_remove(pi)
+                    }
+                    return (204u16, .None, "".clone())
+                }
+                if req.method == "PATCH" {
+                    let result: (u16, str) = apply_player_update(mut app, si, guild, req, now_ns, wall_ms)
+                    return (result.0, .Some("application/json".clone()), result.1)
+                }
+            }
+        }
+    }
+    (404u16, .Some("application/json".clone()), error_body(404u16, "Not Found", req.path, wall_ms))
+}
+
+fn close_conn(mut app: AppState, ci: u64, now_ns: u64) needs { std.sys.Net } {
+    let conn_id: u64 = app.conns[ci].id
+    if app.conns[ci].ws_mode { detach_session_from_conn(mut app, conn_id, now_ns) }
+    let fd: std.os.Fd = std.os.from_raw(app.conns[ci].fd_raw)
+    std.sys.Net.close_quiet(move fd)
+    let _ = app.conns.try_remove(ci)
+}
+
+pub fn main() needs { std.sys.Host } {
+    let cfg: Config = try {
+        let text: str = std.sys.Fs.read_text("application.yml")?
+        parse_config(text) ?? Config.default()
+    } catch {
+        _ => Config.default(),
+    }
+    let address: std.sys.SocketAddr = try {
+        std.sys.SocketAddr.parse_ip(cfg.address, cfg.port)?
+    } catch {
+        _ => std.sys.SocketAddr.unspecified(cfg.port),
+    }
+    let listener: std.os.Fd = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 128 }) ?? std.os.from_raw(-1)
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    let start: u64 = now_mono_ns()
+    let app: AppState = AppState.new(move cfg, start)
+    let listen_text: str = "periodlink listening on "
+    listen_text.push(address.text())
+    listen_text.push("\n")
+    std.sys.Stdio.write_out(listen_text) ?? ()
+
+    while true {
+        let accepted_raw: i32 = try {
+            let accepted_fd: std.os.Fd = std.sys.Net.accept_nonblocking(listener)?
+            std.os.into_raw(move accepted_fd)
+        } catch {
+            std.sys.IoError { kind, .. } if kind == .WouldBlock => -1i32,
+            _ => -1i32,
+        }
+        if accepted_raw >= 0i32 {
+            let fd: std.os.Fd = std.os.from_raw(accepted_raw)
+            std.sys.Net.set_nonblocking(fd, true) ?? ()
+            let raw: i32 = std.os.into_raw(move fd)
+            let conn: Conn = Conn {
+                id: app.next_conn_id,
+                fd_raw: raw,
+                inbuf: std.bytes.Bytes.with_capacity(4096),
+                outbuf: std.bytes.Bytes.new(),
+                out_from: 0,
+                ws_mode: false,
+                close_after_write: false,
+                closing: false,
+                session_id: .None,
+                ws_frag_opcode: 0,
+                ws_frag: std.bytes.Bytes.new(),
+            }
+            app.next_conn_id += 1u64
+            app.conns.push(conn)
+        }
+
+        let now: u64 = now_mono_ns()
+        tick_state(mut app, now, now_wall_ms())
+        let ci: u64 = 0u64
+        while ci < app.conns.len() {
+            let fd: std.os.Fd = std.os.from_raw(app.conns[ci].fd_raw)
+            let read_result: Option<u64> = try {
+                .Some(std.sys.Net.recv_upto(fd, mut app.conns[ci].inbuf, 65536u64)?)
+            } catch {
+                std.sys.IoError { kind, .. } if kind == .WouldBlock => .None,
+                _ => { app.conns[ci].closing = true; .None },
+            }
+            app.conns[ci].fd_raw = std.os.into_raw(move fd)
+            if read_result is .Some(n) && n == 0u64 { app.conns[ci].closing = true }
+
+            if !app.conns[ci].ws_mode && !app.conns[ci].closing {
+                match parse_http_request(app.conns[ci].inbuf.view_of()) {
+                    .Ready { request, consumed } => {
+                        app.conns[ci].inbuf.consume(consumed)
+                        let auth: Option<str> = request_header(request, "authorization")
+                        if request.path == "/v4/websocket" {
+                            let key: Option<str> = request_header(request, "sec-websocket-key")
+                            let user_id: str = request_header(request, "user-id") ?? ""
+                            if auth is .None || auth != .Some(app.cfg.password.clone()) {
+                                app.conns[ci].outbuf.push_bytes(std.bytes.of_str(build_response(401u16, .None, "")).view_of())
+                                app.conns[ci].close_after_write = true
+                            } else if user_id.is_empty() || user_id == "0" || key is .None {
+                                app.conns[ci].outbuf.push_bytes(std.bytes.of_str(build_response(400u16, .None, "")).view_of())
+                                app.conns[ci].close_after_write = true
+                            } else {
+                                let previous: Option<str> = request_header(request, "session-id")
+                                let resumed: bool = if previous is .Some(old_id) {
+                                    find_session_index(app, old_id) is .Some(_)
+                                } else { false }
+                                let sid: str = if previous is .Some(old_id) && resumed { old_id } else { make_session_id(mut app) }
+                                let si: u64 = if find_session_index(app, sid) is .Some(found) {
+                                    found
+                                } else {
+                                    app.sessions.push(Session {
+                                        id: sid.clone(), resumable: false, timeout_sec: app.cfg.resume_timeout_sec,
+                                        attached_conn: .Some(app.conns[ci].id), paused_since_ns: .None,
+                                        players: Vec.new<Player>(), queue: Vec.new<str>(),
+                                    })
+                                    app.sessions.len() - 1u64
+                                }
+                                app.sessions[si].attached_conn = .Some(app.conns[ci].id)
+                                app.sessions[si].paused_since_ns = .None
+                                app.conns[ci].ws_mode = true
+                                app.conns[ci].session_id = .Some(sid.clone())
+                                let accept: str = http.websocket_accept_key(key ?? "")
+                                app.conns[ci].outbuf.push_bytes(std.bytes.of_str(upgrade_response(accept, resumed)).view_of())
+                                ws_queue(mut app.conns[ci], ready_json(resumed, sid))
+                                if resumed {
+                                    for msg in app.sessions[si].queue {
+                                        ws_queue(mut app.conns[ci], msg)
+                                    }
+                                    app.sessions[si].queue.clear()
+                                }
+                            }
+                        } else if auth is .None {
+                            app.conns[ci].outbuf.push_bytes(std.bytes.of_str(build_response(401u16, .None, "")).view_of())
+                            app.conns[ci].close_after_write = true
+                        } else if auth != .Some(app.cfg.password.clone()) {
+                            app.conns[ci].outbuf.push_bytes(std.bytes.of_str(build_response(403u16, .None, "")).view_of())
+                            app.conns[ci].close_after_write = true
+                        } else {
+                            let result: (u16, Option<str>, str) = rest_request(mut app, request, now, now_wall_ms())
+                            app.conns[ci].outbuf.push_bytes(std.bytes.of_str(build_response(result.0, result.1, result.2)).view_of())
+                            app.conns[ci].close_after_write = true
+                        }
+                    },
+                    .Bad => {
+                        app.conns[ci].outbuf.push_bytes(std.bytes.of_str(build_response(400u16, .None, "")).view_of())
+                        app.conns[ci].close_after_write = true
+                    },
+                    .Incomplete => (),
+                }
+            } else if app.conns[ci].ws_mode && !app.conns[ci].closing {
+                let _ = ws_read_frames(mut app.conns[ci])
+                if app.conns[ci].session_id is .Some(sid) && find_session_index(app, sid) is .Some(si) {
+                    while !app.sessions[si].queue.is_empty() {
+                        let msg: str = app.sessions[si].queue.try_remove(0u64) ?? ""
+                        ws_queue(mut app.conns[ci], msg)
+                    }
+                }
+            }
+            if app.conns[ci].ws_mode && app.conns[ci].session_id is .Some(sid) && find_session_index(app, sid) is .Some(si) {
+                while !app.sessions[si].queue.is_empty() {
+                    let msg: str = app.sessions[si].queue.try_remove(0u64) ?? ""
+                    ws_queue(mut app.conns[ci], msg)
+                }
+            }
+            if app.conns[ci].outbuf.len() > app.conns[ci].out_from {
+                let fd_out: std.os.Fd = std.os.from_raw(app.conns[ci].fd_raw)
+                let sent: Option<u64> = try {
+                    .Some(std.sys.Net.send_from(fd_out, app.conns[ci].outbuf, app.conns[ci].out_from)?)
+                } catch {
+                    _ => .None,
+                }
+                app.conns[ci].fd_raw = std.os.into_raw(move fd_out)
+                if sent is .Some(n) { app.conns[ci].out_from += n }
+            }
+            if app.conns[ci].close_after_write && app.conns[ci].out_from >= app.conns[ci].outbuf.len() {
+                close_conn(mut app, ci, now)
+            } else {
+                ci += 1u64
+            }
+        }
+        std.time.sleep(std.time.nanos(5000000u64))
+    }
+}

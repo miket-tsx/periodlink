@@ -1,0 +1,673 @@
+namespace periodlink
+
+pub struct Voice {
+    token: str,
+    endpoint: str,
+    session_id: str,
+    channel_id: Option<str>,
+}
+
+pub fn Voice.empty() -> Voice {
+    Voice {
+        token: "",
+        endpoint: "",
+        session_id: "",
+        channel_id: .None,
+    }
+}
+
+pub struct TrackEntry {
+    info: TrackInfo,
+    detail: str,
+    user_data: str,
+}
+
+pub fn TrackEntry.duplicate(t: TrackEntry) -> TrackEntry {
+    TrackEntry {
+        info: TrackInfo {
+            identifier: t.info.identifier.clone(),
+            is_seekable: t.info.is_seekable,
+            author: t.info.author.clone(),
+            length: t.info.length,
+            is_stream: t.info.is_stream,
+            position: t.info.position,
+            title: t.info.title.clone(),
+            uri: option_clone(t.info.uri),
+            artwork_url: option_clone(t.info.artwork_url),
+            isrc: option_clone(t.info.isrc),
+            source_name: t.info.source_name.clone(),
+        },
+        detail: t.detail.clone(),
+        user_data: t.user_data.clone(),
+    }
+}
+
+pub fn option_clone(v: Option<str>) -> Option<str> {
+    if v is .Some(s) { .Some(s.clone()) } else { .None }
+}
+
+pub struct Player {
+    guild_id: str,
+    track: Option<TrackEntry>,
+    volume: i64,
+    paused: bool,
+    position_ms: i64,
+    base_mono_ns: u64,
+    end_time: Option<i64>,
+    filters: str,
+    voice: Voice,
+    connected: bool,
+    ping: i64,
+    next_update_ns: u64,
+    rest_play_started: bool,
+}
+
+pub fn Player.new(guild_id: str, now_ns: u64) -> Player {
+    Player {
+        guild_id: guild_id.clone(),
+        track: .None,
+        volume: 100i64,
+        paused: false,
+        position_ms: 0i64,
+        base_mono_ns: now_ns,
+        end_time: .None,
+        filters: "{}".clone(),
+        voice: Voice.empty(),
+        connected: false,
+        ping: -1i64,
+        next_update_ns: now_ns,
+        rest_play_started: false,
+    }
+}
+
+pub fn Player.duplicate(p: Player) -> Player {
+    Player {
+        guild_id: p.guild_id.clone(),
+        track: option_clone_track_state(p.track),
+        volume: p.volume,
+        paused: p.paused,
+        position_ms: p.position_ms,
+        base_mono_ns: p.base_mono_ns,
+        end_time: p.end_time,
+        filters: p.filters.clone(),
+        voice: Voice {
+            token: p.voice.token.clone(),
+            endpoint: p.voice.endpoint.clone(),
+            session_id: p.voice.session_id.clone(),
+            channel_id: option_clone(p.voice.channel_id),
+        },
+        connected: p.connected,
+        ping: p.ping,
+        next_update_ns: p.next_update_ns,
+        rest_play_started: p.rest_play_started,
+    }
+}
+
+pub fn option_clone_track_state(v: Option<TrackEntry>) -> Option<TrackEntry> {
+    if v is .Some(t) { .Some(TrackEntry.duplicate(t)) } else { .None }
+}
+
+pub struct Session {
+    id: str,
+    resumable: bool,
+    timeout_sec: i64,
+    attached_conn: Option<u64>,
+    paused_since_ns: Option<u64>,
+    players: Vec<Player>,
+    queue: Vec<str>,
+}
+
+pub struct Conn {
+    id: u64,
+    fd_raw: i32,
+    inbuf: std.bytes.Bytes,
+    outbuf: std.bytes.Bytes,
+    out_from: u64,
+    ws_mode: bool,
+    close_after_write: bool,
+    closing: bool,
+    session_id: Option<str>,
+    ws_frag_opcode: u8,
+    ws_frag: std.bytes.Bytes,
+}
+
+pub struct AppState {
+    cfg: Config,
+    sessions: Vec<Session>,
+    conns: Vec<Conn>,
+    start_ns: u64,
+    next_conn_id: u64,
+    next_session_id: u64,
+    last_stats_ns: u64,
+    player_update_interval_ns: u64,
+}
+
+pub fn AppState.new(move cfg: Config, start_ns: u64) -> AppState {
+    let interval_sec: i64 = if cfg.player_update_interval_sec > 0i64 { cfg.player_update_interval_sec } else { 5i64 };
+    AppState {
+        cfg,
+        sessions: Vec.new<Session>(),
+        conns: Vec.new<Conn>(),
+        start_ns,
+        next_conn_id: 1u64,
+        next_session_id: 1u64,
+        last_stats_ns: start_ns,
+        player_update_interval_ns: interval_sec.to_u64() * 1000000000u64,
+    }
+}
+
+pub fn now_mono_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+pub fn now_wall_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1000000i64
+}
+
+pub fn info_at(info: TrackInfo, pos_ms: i64) -> TrackInfo {
+    let pos: u64 = if pos_ms > 0i64 { pos_ms.to_u64() } else { 0u64 };
+    TrackInfo {
+        identifier: info.identifier.clone(),
+        is_seekable: info.is_seekable,
+        author: info.author.clone(),
+        length: info.length,
+        is_stream: info.is_stream,
+        position: pos,
+        title: info.title.clone(),
+        uri: option_clone(info.uri),
+        artwork_url: option_clone(info.artwork_url),
+        isrc: option_clone(info.isrc),
+        source_name: info.source_name.clone(),
+    }
+}
+
+pub fn current_position(p: Player, now_ns: u64) -> i64 {
+    let pos: i64 = p.position_ms;
+    if p.track is .Some(_) {
+        if !p.paused && now_ns > p.base_mono_ns {
+            let elapsed_ms: i64 = ((now_ns - p.base_mono_ns) / 1000000u64).to_i64();
+            let new_pos: i64 = if elapsed_ms > 2000000000i64 { 2000000000i64 } else { elapsed_ms };
+            pos = p.position_ms + new_pos;
+        }
+        if pos < 0i64 { pos = 0i64 }
+        if p.end_time is .Some(e) {
+            if e > 0i64 && pos > e { pos = e }
+        }
+        if p.track is .Some(t) {
+            if !t.info.is_stream && t.info.length > 0u64 {
+                let len: i64 = if t.info.length > 9000000000000u64 { 9000000000000i64 } else { t.info.length.to_i64() };
+                if pos > len { pos = len }
+            }
+        }
+    } else {
+        pos = 0i64
+    }
+    pos
+}
+
+pub fn write_track_info(mut w: Jw, info: TrackInfo, pos: i64) {
+    w.raw("{")
+    w.key("identifier")
+    w.str(info.identifier)
+    w.raw(",")
+    w.key("isSeekable")
+    w.bool(info.is_seekable)
+    w.raw(",")
+    w.key("author")
+    w.str(info.author)
+    w.raw(",")
+    w.key("length")
+    w.u64(info.length)
+    w.raw(",")
+    w.key("isStream")
+    w.bool(info.is_stream)
+    w.raw(",")
+    w.key("position")
+    if pos < 0i64 { w.u64(0u64) } else { w.i64(pos) }
+    w.raw(",")
+    w.key("title")
+    w.str(info.title)
+    w.raw(",")
+    w.key("uri")
+    w.opt_str(info.uri)
+    w.raw(",")
+    w.key("sourceName")
+    w.str(info.source_name)
+    w.raw(",")
+    w.key("artworkUrl")
+    w.opt_str(info.artwork_url)
+    w.raw(",")
+    w.key("isrc")
+    w.opt_str(info.isrc)
+    w.raw("}")
+}
+
+pub fn write_track_object(mut w: Jw, encoded: str, info: TrackInfo, pos: i64, user_data: str) {
+    w.raw("{")
+    w.key("encoded")
+    w.str(encoded)
+    w.raw(",")
+    w.key("info")
+    write_track_info(mut w, info, pos)
+    w.raw(",")
+    w.key("pluginInfo")
+    w.raw("{}")
+    w.raw(",")
+    w.key("userData")
+    if user_data.is_empty() { w.raw("{}") } else { w.raw(user_data) }
+    w.raw("}")
+}
+
+pub fn track_json(entry: TrackEntry, pos: i64) -> str {
+    let cur_info: TrackInfo = info_at(entry.info, pos)
+    let encoded: str = encode_track(cur_info, entry.detail)
+    let w: Jw = Jw.new()
+    write_track_object(mut w, encoded, cur_info, pos, entry.user_data)
+    w.finish()
+}
+
+pub fn loaded_track_json(info: TrackInfo, detail: str, user_data: str) -> str {
+    let pos: i64 = info.position.to_i64();
+    let cur: TrackInfo = info_at(info, pos)
+    let encoded: str = encode_track(cur, detail)
+    let w: Jw = Jw.new()
+    write_track_object(mut w, encoded, cur, pos, user_data)
+    w.finish()
+}
+
+pub fn write_voice(mut w: Jw, v: Voice) {
+    w.raw("{")
+    w.key("token")
+    w.str(v.token)
+    w.raw(",")
+    w.key("endpoint")
+    w.str(v.endpoint)
+    w.raw(",")
+    w.key("sessionId")
+    w.str(v.session_id)
+    w.raw(",")
+    w.key("channelId")
+    w.opt_str(v.channel_id)
+    w.raw("}")
+}
+
+pub fn write_player(mut w: Jw, p: Player, now_ns: u64, wall_ms: i64) {
+    let pos: i64 = current_position(p, now_ns)
+    w.raw("{")
+    w.key("guildId")
+    w.str(p.guild_id)
+    w.raw(",")
+    w.key("track")
+    if p.track is .Some(t) {
+        let tj: str = track_json(t, pos)
+        w.raw(tj)
+    } else {
+        w.null()
+    }
+    w.raw(",")
+    w.key("volume")
+    w.i64(p.volume)
+    w.raw(",")
+    w.key("paused")
+    w.bool(p.paused)
+    w.raw(",")
+    w.key("state")
+    w.raw("{")
+    w.key("time")
+    w.i64(wall_ms)
+    w.raw(",")
+    w.key("position")
+    if pos < 0i64 { w.u64(0u64) } else { w.i64(pos) }
+    w.raw(",")
+    w.key("connected")
+    w.bool(p.connected)
+    w.raw(",")
+    w.key("ping")
+    w.i64(p.ping)
+    w.raw("}")
+    w.raw(",")
+    w.key("voice")
+    write_voice(mut w, p.voice)
+    w.raw(",")
+    w.key("filters")
+    if p.filters.is_empty() { w.raw("{}") } else { w.raw(p.filters) }
+    w.raw("}")
+}
+
+pub fn player_json(p: Player, now_ns: u64, wall_ms: i64) -> str {
+    let w: Jw = Jw.new()
+    write_player(mut w, p, now_ns, wall_ms)
+    w.finish()
+}
+
+pub fn player_update_json(p: Player, now_ns: u64, wall_ms: i64) -> str {
+    let pos: i64 = current_position(p, now_ns)
+    let w: Jw = Jw.new()
+    w.raw("{")
+    w.key("op")
+    w.str("playerUpdate")
+    w.raw(",")
+    w.key("state")
+    w.raw("{")
+    w.key("time")
+    w.i64(wall_ms)
+    w.raw(",")
+    w.key("position")
+    if pos < 0i64 { w.u64(0u64) } else { w.i64(pos) }
+    w.raw(",")
+    w.key("connected")
+    w.bool(p.connected)
+    w.raw(",")
+    w.key("ping")
+    w.i64(p.ping)
+    w.raw("}")
+    w.raw(",")
+    w.key("guildId")
+    w.str(p.guild_id)
+    w.raw("}")
+    w.finish()
+}
+
+pub fn track_start_event(guild_id: str, entry: TrackEntry, pos: i64) -> str {
+    let tj: str = track_json(entry, pos)
+    let w: Jw = Jw.new()
+    w.raw("{")
+    w.key("op")
+    w.str("event")
+    w.raw(",")
+    w.key("type")
+    w.str("TrackStartEvent")
+    w.raw(",")
+    w.key("guildId")
+    w.str(guild_id)
+    w.raw(",")
+    w.key("track")
+    w.raw(tj)
+    w.raw("}")
+    w.finish()
+}
+
+pub fn track_end_event(guild_id: str, entry: TrackEntry, pos: i64, reason: str) -> str {
+    let tj: str = track_json(entry, pos)
+    let w: Jw = Jw.new()
+    w.raw("{")
+    w.key("op")
+    w.str("event")
+    w.raw(",")
+    w.key("type")
+    w.str("TrackEndEvent")
+    w.raw(",")
+    w.key("guildId")
+    w.str(guild_id)
+    w.raw(",")
+    w.key("track")
+    w.raw(tj)
+    w.raw(",")
+    w.key("reason")
+    w.str(reason)
+    w.raw("}")
+    w.finish()
+}
+
+pub fn ready_json(resumed: bool, session_id: str) -> str {
+    let w: Jw = Jw.new()
+    w.raw("{")
+    w.key("op")
+    w.str("ready")
+    w.raw(",")
+    w.key("resumed")
+    w.bool(resumed)
+    w.raw(",")
+    w.key("sessionId")
+    w.str(session_id)
+    w.raw("}")
+    w.finish()
+}
+
+pub fn session_json(s: Session) -> str {
+    let w: Jw = Jw.new()
+    w.raw("{")
+    w.key("resuming")
+    w.bool(s.resumable)
+    w.raw(",")
+    w.key("timeout")
+    w.i64(s.timeout_sec)
+    w.raw("}")
+    w.finish()
+}
+
+pub fn find_session_index(app: AppState, id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < app.sessions.len() {
+        if app.sessions[i].id == id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn find_player_index(s: Session, guild_id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < s.players.len() {
+        if s.players[i].guild_id == guild_id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn find_conn_index(app: AppState, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < app.conns.len() {
+        if app.conns[i].id == id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn session_push(mut s: Session, message: str) {
+    s.queue.push(message.clone())
+}
+
+pub fn count_players(app: AppState) -> (u64, u64) {
+    let total: u64 = 0u64
+    let playing: u64 = 0u64
+    for i in 0..app.sessions.len() {
+        let s: Session = app.sessions[i]
+        if s.attached_conn is .Some(_) {
+            for j in 0..s.players.len() {
+                let p: Player = s.players[j]
+                total += 1u64
+                if p.track is .Some(_) && !p.paused { playing += 1u64 }
+            }
+        }
+    }
+    (total, playing)
+}
+
+pub fn stats_json(app: AppState, include_frame_stats: bool, session_idx: Option<u64>, now_ns: u64, wall_ms: i64) -> str {
+    let total_players: u64 = 0u64
+    let playing_players: u64 = 0u64
+    if session_idx is .Some(si) {
+        let s: Session = app.sessions[si]
+        for j in 0..s.players.len() {
+            let p: Player = s.players[j]
+            total_players += 1u64
+            if p.track is .Some(_) && !p.paused { playing_players += 1u64 }
+        }
+    } else {
+        let counts: (u64, u64) = count_players(app)
+        total_players = counts.0
+        playing_players = counts.1
+    }
+    let uptime_ms: i64 = ((now_ns - app.start_ns) / 1000000u64).to_i64()
+    let cores: u64 = 1u64
+    let w: Jw = Jw.new()
+    w.raw("{")
+    if include_frame_stats {
+        w.key("op")
+        w.str("stats")
+        w.raw(",")
+    }
+    w.key("players")
+    w.u64(total_players)
+    w.raw(",")
+    w.key("playingPlayers")
+    w.u64(playing_players)
+    w.raw(",")
+    w.key("uptime")
+    w.i64(uptime_ms)
+    w.raw(",")
+    w.key("memory")
+    w.raw("{")
+    w.key("free")
+    w.i64(134217728i64)
+    w.raw(",")
+    w.key("used")
+    w.i64(33554432i64)
+    w.raw(",")
+    w.key("allocated")
+    w.i64(67108864i64)
+    w.raw(",")
+    w.key("reservable")
+    w.i64(268435456i64)
+    w.raw("}")
+    w.raw(",")
+    w.key("cpu")
+    w.raw("{")
+    w.key("cores")
+    w.u64(cores)
+    w.raw(",")
+    w.key("systemLoad")
+    w.f64(0.0)
+    w.raw(",")
+    w.key("lavalinkLoad")
+    w.f64(0.0)
+    w.raw("}")
+    if include_frame_stats {
+        w.raw(",")
+        w.key("frameStats")
+        if playing_players == 0u64 {
+            w.null()
+        } else {
+            w.raw("{")
+            w.key("sent")
+            w.u64(0u64)
+            w.raw(",")
+            w.key("nulled")
+            w.u64(0u64)
+            w.raw(",")
+            w.key("deficit")
+            w.u64(3000u64)
+            w.raw("}")
+        }
+    }
+    w.raw("}")
+    w.finish()
+}
+
+pub fn get_or_create_player(mut app: AppState, si: u64, guild_id: str, now_ns: u64) -> u64 {
+    if find_player_index(app.sessions[si], guild_id) is .Some(pi) {
+        return pi
+    } else {
+        let p: Player = Player.new(guild_id, now_ns)
+        app.sessions[si].players.push(p)
+        app.sessions[si].players.len() - 1u64
+    }
+}
+
+pub fn send_player_update(mut app: AppState, si: u64, pi: u64, now_ns: u64, wall_ms: i64) {
+    if app.sessions[si].attached_conn is .Some(_) {
+        let p: Player = app.sessions[si].players[pi]
+        let msg: str = player_update_json(p, now_ns, wall_ms)
+        app.sessions[si].queue.push(msg)
+    }
+}
+
+pub fn detach_session_from_conn(mut app: AppState, conn_id: u64, now_ns: u64) {
+    let sid_opt: Option<str> = if find_conn_index(app, conn_id) is .Some(ci) {
+        let s: Option<str> = option_clone(app.conns[ci].session_id)
+        app.conns[ci].session_id = .None
+        s
+    } else {
+        .None
+    }
+    if sid_opt is .Some(sid) {
+        if find_session_index(app, sid) is .Some(si) {
+            app.sessions[si].attached_conn = .None
+            if app.sessions[si].resumable {
+                app.sessions[si].paused_since_ns = .Some(now_ns)
+            } else {
+                let _ = app.sessions.try_remove(si)
+            }
+        }
+    }
+}
+
+pub fn tick_session_players(mut app: AppState, si: u64, now_ns: u64, wall_ms: i64) {
+    let pi: u64 = 0u64
+    while pi < app.sessions[si].players.len() {
+        let p: Player = app.sessions[si].players[pi]
+        if p.track is .Some(t) {
+            let pos: i64 = current_position(p, now_ns)
+            let length_done: bool = !t.info.is_stream && t.info.length > 0u64 && pos >= t.info.length.to_i64()
+            let end_done: bool = false
+            if p.end_time is .Some(e) {
+                if e > 0i64 && pos >= e { end_done = true }
+            }
+            if length_done || end_done {
+                let entry: TrackEntry = TrackEntry.duplicate(t)
+                let guild_id: str = app.sessions[si].players[pi].guild_id.clone()
+                app.sessions[si].players[pi].track = .None
+                app.sessions[si].players[pi].position_ms = 0i64
+                app.sessions[si].players[pi].base_mono_ns = now_ns
+                app.sessions[si].players[pi].end_time = .None
+                let ev: str = track_end_event(guild_id, entry, pos, "finished")
+                app.sessions[si].queue.push(ev)
+            } else {
+                if now_ns >= app.sessions[si].players[pi].next_update_ns {
+                    send_player_update(mut app, si, pi, now_ns, wall_ms)
+                    app.sessions[si].players[pi].next_update_ns = now_ns + app.player_update_interval_ns
+                }
+            }
+        }
+        pi += 1u64
+    }
+}
+
+pub fn tick_state(mut app: AppState, now_ns: u64, wall_ms: i64) {
+    // Expire paused resumable sessions whose timeout elapsed.
+    let si: u64 = 0u64
+    while si < app.sessions.len() {
+        let expired: bool = false
+        if app.sessions[si].attached_conn is .None {
+            if app.sessions[si].paused_since_ns is .Some(t) {
+                let timeout_sec: i64 = if app.sessions[si].timeout_sec > 0i64 { app.sessions[si].timeout_sec } else { 60i64 }
+                let timeout_ns: u64 = timeout_sec.to_u64() * 1000000000u64
+                if now_ns >= t + timeout_ns { expired = true }
+            }
+        }
+        if expired {
+            let _ = app.sessions.try_remove(si)
+        } else {
+            si += 1u64
+        }
+    }
+
+    let s: u64 = 0u64
+    while s < app.sessions.len() {
+        tick_session_players(mut app, s, now_ns, wall_ms)
+        s += 1u64
+    }
+
+    // Sync stats every minute to every attached session.
+    if now_ns >= app.last_stats_ns + 60000000000u64 {
+        let s2: u64 = 0u64
+        while s2 < app.sessions.len() {
+            if app.sessions[s2].attached_conn is .Some(_) {
+                let msg: str = stats_json(app, true, .Some(s2), now_ns, wall_ms)
+                app.sessions[s2].queue.push(msg)
+            }
+            s2 += 1u64
+        }
+        app.last_stats_ns = now_ns
+    }
+}

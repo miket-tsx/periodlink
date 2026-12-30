@@ -1,0 +1,56 @@
+namespace periodlink
+
+pub fn ws_queue(mut c: Conn, text: str) {
+    let frame: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str(text), .None)
+    c.outbuf.push_bytes(frame.view_of())
+}
+
+pub fn ws_queue_control(mut c: Conn, opcode: u8, payload: [u8]) {
+    let frame: std.bytes.Bytes = http.ws_encode_frame(true, opcode, payload, .None)
+    c.outbuf.push_bytes(frame.view_of())
+}
+
+pub fn ws_close(mut c: Conn) {
+    if !c.closing {
+        ws_queue_control(mut c, http.WS_OPCODE_CLOSE, b"\x03\xe8")
+        c.close_after_write = true
+        c.closing = true
+    }
+}
+
+pub fn ws_read_frames(mut c: Conn) -> bool {
+    let keep: bool = true
+    while keep {
+        let decoded: http.WsDecoded = http.ws_decode_frame(c.inbuf.view_of(), 16777216u64)
+        match decoded {
+            .Incomplete => break,
+            .TooLarge { .. } | .Malformed => {
+                ws_close(mut c)
+                break
+            },
+            .Frame { frame, consumed } => {
+                c.inbuf.consume(consumed)
+                if !frame.masked {
+                    ws_close(mut c)
+                    break
+                }
+                if frame.opcode == http.WS_OPCODE_CLOSE {
+                    let payload: [u8] = frame.payload.view_of()
+                    ws_queue_control(mut c, http.WS_OPCODE_CLOSE, payload)
+                    c.close_after_write = true
+                    c.closing = true
+                    break
+                } else if frame.opcode == http.WS_OPCODE_PING {
+                    ws_queue_control(mut c, http.WS_OPCODE_PONG, frame.payload.view_of())
+                } else if frame.opcode == http.WS_OPCODE_TEXT {
+                    // Lavalink v4 does not accept client WebSocket messages.
+                } else if frame.opcode != http.WS_OPCODE_PONG {
+                    ws_close(mut c)
+                    break
+                }
+            },
+        }
+    }
+    keep
+}
+

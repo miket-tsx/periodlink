@@ -1,0 +1,368 @@
+namespace periodlink
+
+pub struct Header {
+    name: str,
+    value: str,
+}
+
+pub struct HttpRequest {
+    method: str,
+    path: str,
+    query: str,
+    headers: Vec<Header>,
+    body: str,
+}
+
+pub enum ParsedHttp {
+    Incomplete,
+    Bad,
+    Ready { request: HttpRequest, consumed: u64 },
+}
+
+fn parse_u64_opt(s: str) -> Option<u64> {
+    try {
+        .Some(std.text.parse_u64(s.trim())?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+pub fn request_header(req: HttpRequest, lower_name: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < req.headers.len() {
+        if req.headers[i].name == lower_name {
+            return .Some(req.headers[i].value.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn parse_http_request(buf: [u8]) -> ParsedHttp {
+    if find_bytes(buf, b"\r\n\r\n") is .None {
+        if buf.len > 65536u64 { return ParsedHttp.Bad }
+        return ParsedHttp.Incomplete
+    }
+    let sep: u64 = match find_bytes(buf, b"\r\n\r\n") {
+        .Some(at) => at,
+        .None => return ParsedHttp.Incomplete,
+    }
+    let block: str = try {
+        std.text.from_utf8_slice(buf[0..sep])?
+    } catch {
+        std.Malformed { .. } => return ParsedHttp.Bad,
+    }
+    let lines: Vec<str> = block.split("\r\n")
+    if lines.is_empty() { return ParsedHttp.Bad }
+    let first: Vec<str> = std.text.split_whitespace(lines[0])
+    if first.len() < 3u64 { return ParsedHttp.Bad }
+    let method: str = first[0].clone()
+    let target: str = first[1].clone()
+
+    let path: str = ""
+    let query: str = ""
+    if index_of(target, "?") is .Some(q) {
+        path = target[0u64..q].clone()
+        query = target[q + 1u64..target.len].clone()
+    } else {
+        path = target.clone()
+    }
+
+    let headers: Vec<Header> = Vec.new<Header>()
+    let content_length: u64 = 0u64
+    let li: u64 = 1u64
+    while li < lines.len() {
+        let line: str = lines[li].clone()
+        if !line.is_empty() {
+            if index_of(line, ":") is .Some(c) {
+                let name: str = ascii_lower(line[0u64..c].trim())
+                let value: str = line[c + 1u64..line.len].trim().clone()
+                if name == "content-length" {
+                    if parse_u64_opt(value.clone()) is .Some(n) {
+                        content_length = n
+                    } else {
+                        return ParsedHttp.Bad
+                    }
+                }
+                headers.push(Header { name, value })
+            } else {
+                return ParsedHttp.Bad
+            }
+        }
+        li += 1u64
+    }
+
+    if content_length > 16777216u64 { return ParsedHttp.Bad }
+    let body_start: u64 = sep + 4u64
+    if buf.len < body_start + content_length { return ParsedHttp.Incomplete }
+    let total: u64 = body_start + content_length
+    let body_bytes: [u8] = buf[body_start..total]
+    let body: str = if content_length == 0u64 {
+        "".clone()
+    } else {
+        try {
+            std.text.from_utf8_slice(body_bytes)?
+        } catch {
+            std.Malformed { .. } => return ParsedHttp.Bad,
+        }
+    }
+    ParsedHttp.Ready {
+        request: HttpRequest {
+            method,
+            path,
+            query,
+            headers,
+            body,
+        },
+        consumed: total,
+    }
+}
+
+pub fn reason_phrase(status: u16) -> str {
+    if status == 200u16 { "OK".clone() }
+    else if status == 101u16 { "Switching Protocols".clone() }
+    else if status == 204u16 { "No Content".clone() }
+    else if status == 400u16 { "Bad Request".clone() }
+    else if status == 401u16 { "Unauthorized".clone() }
+    else if status == 403u16 { "Forbidden".clone() }
+    else if status == 404u16 { "Not Found".clone() }
+    else if status == 405u16 { "Method Not Allowed".clone() }
+    else if status == 415u16 { "Unsupported Media Type".clone() }
+    else if status == 500u16 { "Internal Server Error".clone() }
+    else { "Error".clone() }
+}
+
+pub fn build_response(status: u16, content_type: Option<str>, body: str) -> str {
+    let out: str = ""
+    out.push("HTTP/1.1 ")
+    out.push_u64(status.to_u64())
+    out.push(" ")
+    out.push(reason_phrase(status))
+    out.push("\r\n")
+    if content_type is .Some(ct) {
+        out.push("Content-Type: ")
+        out.push(ct)
+        out.push("\r\n")
+    }
+    out.push("Content-Length: ")
+    out.push_u64(body.len)
+    out.push("\r\nConnection: close\r\n\r\n")
+    out.push(body)
+    out
+}
+
+pub fn json_response(status: u16, body: str) -> str {
+    build_response(status, .Some("application/json".clone()), body)
+}
+
+pub fn error_body(status: u16, message: str, path: str, wall_ms: i64) -> str {
+    let w: Jw = Jw.new()
+    w.raw("{")
+    w.key("timestamp")
+    w.i64(wall_ms)
+    w.raw(",")
+    w.key("status")
+    w.u64(status.to_u64())
+    w.raw(",")
+    w.key("error")
+    w.str(reason_phrase(status))
+    w.raw(",")
+    w.key("message")
+    w.str(message)
+    w.raw(",")
+    w.key("path")
+    w.str(path)
+    w.raw("}")
+    w.finish()
+}
+
+pub fn error_response(status: u16, message: str, path: str, wall_ms: i64) -> str {
+    json_response(status, error_body(status, message, path, wall_ms))
+}
+
+pub fn upgrade_response(accept: str, resumed: bool) -> str {
+    let out: str = ""
+    out.push("HTTP/1.1 101 Switching Protocols\r\n")
+    out.push("Upgrade: websocket\r\n")
+    out.push("Connection: Upgrade\r\n")
+    out.push("Sec-WebSocket-Accept: ")
+    out.push(accept)
+    out.push("\r\nSession-Resumed: ")
+    if resumed { out.push("true") } else { out.push("false") }
+    out.push("\r\n\r\n")
+    out
+}
+
+/// Split a path like /v4/sessions/{id}/players/{guild} into raw segments.
+pub fn path_segments(path: str) -> Vec<str> {
+    let raw: Vec<str> = path.split("/")
+    let out: Vec<str> = Vec.new<str>()
+    for part in raw {
+        if !part.is_empty() {
+            out.push(part.clone())
+        }
+    }
+    out
+}
+
+pub fn json_value(body: str, name: str) -> Option<std.json.Value> {
+    let root: std.json.Value = try {
+        std.json.Value.parse(body)?
+    } catch {
+        _ => return .None,
+    }
+    if root.get_view(name) is .Some(v) {
+        return .Some(v.to_owned())
+    }
+    .None
+}
+
+pub fn json_str(body: str, name: str) -> Option<str> {
+    if json_value(body, name) is .Some(v) {
+        return v.as_str()
+    }
+    .None
+}
+
+pub fn json_i64(body: str, name: str) -> Option<i64> {
+    if json_value(body, name) is .Some(v) {
+        return v.as_i64()
+    }
+    .None
+}
+
+pub fn json_bool(body: str, name: str) -> Option<bool> {
+    if json_value(body, name) is .Some(v) {
+        return v.as_bool()
+    }
+    .None
+}
+
+pub fn json_object(body: str, name: str) -> Option<std.json.Value> {
+    if json_value(body, name) is .Some(v) && v is .Object {
+        return .Some(v)
+    }
+    .None
+}
+
+pub fn query_bool(query: str, name: str) -> bool {
+    if query_value(query, name) is .Some(v) {
+        let t: str = ascii_lower(v.trim())
+        return t == "true" || t == "1" || t == "yes"
+    }
+    false
+}
+
+pub fn load_result_json(result: LoadResult) -> str {
+    let w: Jw = Jw.new()
+    w.raw("{")
+    match result {
+        .Empty => {
+            w.key("loadType")
+            w.str("empty")
+            w.raw(",")
+            w.key("data")
+            w.null()
+        },
+        .Failed { message } => {
+            w.key("loadType")
+            w.str("error")
+            w.raw(",")
+            w.key("data")
+            w.raw("{")
+            w.key("message")
+            w.str(message)
+            w.raw(",")
+            w.key("severity")
+            w.str("fault")
+            w.raw(",")
+            w.key("cause")
+            w.str(message)
+            w.raw(",")
+            w.key("causeStackTrace")
+            w.str("")
+            w.raw("}")
+        },
+        .Track { loaded } => {
+            w.key("loadType")
+            w.str("track")
+            w.raw(",")
+            w.key("data")
+            let body: str = loaded_track_json(loaded.info, loaded.detail, "{}")
+            w.raw(body)
+        },
+    }
+    w.raw("}")
+    w.finish()
+}
+
+pub fn info_json(cfg: Config) -> str {
+    let w: Jw = Jw.new()
+    w.raw("{")
+    w.key("version")
+    w.raw("{")
+    w.key("semver")
+    w.str("4.0.0-periodlink")
+    w.raw(",")
+    w.key("major")
+    w.i64(4)
+    w.raw(",")
+    w.key("minor")
+    w.i64(0)
+    w.raw(",")
+    w.key("patch")
+    w.i64(0)
+    w.raw(",")
+    w.key("preRelease")
+    w.str("periodlink")
+    w.raw("},")
+    w.key("buildTime")
+    w.i64(0)
+    w.raw(",")
+    w.key("git")
+    w.raw("{")
+    w.key("branch")
+    w.str("main")
+    w.raw(",")
+    w.key("commit")
+    w.str("periodlink")
+    w.raw(",")
+    w.key("commitTime")
+    w.i64(0)
+    w.raw("},")
+    w.key("jvm")
+    w.str("Blood")
+    w.raw(",")
+    w.key("lavaplayer")
+    w.str("native")
+    w.raw(",")
+    w.key("sourceManagers")
+    w.raw("[")
+    let first: bool = true
+    for source in cfg.source_names {
+        if !first { w.raw(",") }
+        first = false
+        w.str(source)
+    }
+    w.raw("],")
+    w.key("filters")
+    w.raw("[")
+    let first_filter: bool = true
+    for filter in all_filters() {
+        let disabled: bool = false
+        for d in cfg.disabled_filters {
+            if d == filter { disabled = true }
+        }
+        if !disabled {
+            if !first_filter { w.raw(",") }
+            first_filter = false
+            w.str(filter)
+        }
+    }
+    w.raw("],")
+    w.key("plugins")
+    w.raw("[]")
+    w.raw("}")
+    w.finish()
+}
